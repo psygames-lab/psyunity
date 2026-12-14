@@ -1,0 +1,10 @@
+{
+  "name": "io.github.psygames-lab.psyunity",
+  "displayName": "PsyUnity",
+  "version": "0.1.0-preview.1",
+  "description": "Unity integration scaffold for PsyGames Lab. Exposes target PsySpec versions only.",
+  "author": {
+    "name": "PsyGames Lab",
+    "url": "https://github.com/psygames-lab"
+  }
+}
