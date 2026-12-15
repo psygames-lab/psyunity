@@ -1,8 +1,8 @@
 {
   "name": "io.github.psygames-lab.psyunity",
   "displayName": "PsyUnity",
-  "version": "0.1.0",
-  "description": "Local behavioral recording and fixed-step input and state logging for PsySpec.",
+  "version": "0.2.0",
+  "description": "PsySpec behavior recording and replay with optional PsyBridge Mock markers and OBS video on Windows.",
   "dependencies": {
     "com.unity.nuget.newtonsoft-json": "3.2.2"
   },

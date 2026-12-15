@@ -11,11 +11,15 @@ namespace PsyGamesLab.PsyUnity
     /// <summary>One local PsySpec session. Use on the Unity main thread. End explicitly to mark success.</summary>
     public sealed class PsySession : IDisposable
     {
-        public const string Version = "0.1.0";
+        public const string Version = "0.2.0";
         public string Id { get; }
         public string DirectoryPath { get; }
         public bool Closed { get; private set; }
         public int Tick { get; private set; }
+        public BridgeState BridgeState => bridge?.State ?? BridgeState.Off;
+        internal long Now => clock.Elapsed.Ticks / 10;
+        internal string Game => (string)manifest["game_name"];
+        BridgeClient bridge;
 
         readonly Stopwatch clock = Stopwatch.StartNew();
         readonly string manifestPath;
@@ -28,7 +32,8 @@ namespace PsyGamesLab.PsyUnity
 
         public PsySession(string game, string participant, string study = "pilot", string root = null,
                           object initialState = null, double stepUsec = 0, int seed = 0,
-                          string stateSchema = null, string inputMap = null)
+                          string stateSchema = null, string inputMap = null,
+                          string catalogId = null, string catalogVersion = null)
         {
             if (string.IsNullOrWhiteSpace(game) || string.IsNullOrWhiteSpace(study) ||
                 string.IsNullOrWhiteSpace(participant)) throw new ArgumentException("Missing session label");
@@ -37,6 +42,12 @@ namespace PsyGamesLab.PsyUnity
             DirectoryPath = Path.Combine(root ?? Path.Combine(Application.persistentDataPath, "Sessions"), Id);
             manifestPath = Path.Combine(DirectoryPath, Id + "_session_manifest.json");
             var metadata = JObject.FromObject(new { sdk = "psyunity", sdk_version = Version, clock_id = "stopwatch" });
+            if (catalogId != null || catalogVersion != null)
+            {
+                if (string.IsNullOrWhiteSpace(catalogId) || string.IsNullOrWhiteSpace(catalogVersion))
+                    throw new ArgumentException("Missing catalog id or version");
+                metadata["event_catalog"] = JObject.FromObject(new { id = catalogId, version = catalogVersion });
+            }
             replay = initialState != null;
             if (replay)
             {
@@ -73,10 +84,10 @@ namespace PsyGamesLab.PsyUnity
             else File.Move(temp, manifestPath);
         }
 
-        void Write(string type, string tag, JObject payload)
+        long Write(string type, string tag, JObject payload)
         {
             if (Closed) throw new InvalidOperationException("Session is closed");
-            long time = accepted == 0 ? 0 : clock.Elapsed.Ticks / 10;
+            long time = accepted == 0 ? 0 : Now;
             var row = new JObject {
                 ["event_id"] = "e" + (++accepted), ["event_type"] = type, ["event_tag"] = tag,
                 ["timestamp_usec"] = time, ["session_elapsed_usec"] = time, ["payload"] = payload
@@ -93,22 +104,68 @@ namespace PsyGamesLab.PsyUnity
             catch (IOException)
             {
                 Closed = true;
+                bridge?.Dispose();
                 try { writer.Dispose(); } finally { SaveManifest(false, "write_error"); }
+                throw;
+            }
+            return time;
+        }
+
+        public void OpenBridge(bool mock, bool recordVideo, string fallbackExecutable = null)
+        {
+            if (Closed || accepted != 1 || bridge != null || (!mock && !recordVideo))
+                throw new InvalidOperationException("Select Mock or OBS immediately after session creation");
+            var meta = manifest["metadata"];
+            bridge = new BridgeClient(this, mock, recordVideo, meta["event_catalog"]);
+            meta["equipment"] = JObject.FromObject(new {
+                driver = bridge.Driver, protocol = PsySpecTargets.BridgeProtocol, record = recordVideo, pulses = true
+            });
+            try
+            {
+                SaveManifest(false, "recording");
+                bridge.Start(fallbackExecutable);
+            }
+            catch
+            {
+                bridge.Dispose();
                 throw;
             }
         }
 
-        public void Log(string type, string tag, object payload = null)
+        public BridgeState PollBridge()
+        {
+            if (!Closed) bridge?.Poll();
+            return BridgeState;
+        }
+
+        public void CloseBridge()
+        {
+            if (Closed || BridgeState != BridgeState.Ready) throw new InvalidOperationException("Bridge not ready");
+            if (block.HasValue) EndBlock();
+            Log("media", "sync_pulse", new { code = 242, label = "end" }, 242);
+            bridge.Close();
+        }
+
+        void RequireReady()
+        {
+            if (bridge != null && BridgeState != BridgeState.Ready) throw new InvalidOperationException("Bridge not ready");
+        }
+
+        public void Log(string type, string tag, object payload = null, int markerCode = 0)
         {
             if (string.IsNullOrWhiteSpace(type) || string.IsNullOrWhiteSpace(tag) ||
                 type == "session" || type == "block" || type == "episode" || type == "probe" ||
                 tag == "input_step" || tag == "frame_sample")
                 throw new ArgumentException("Missing or reserved event name");
-            Write(type, tag, payload == null ? new JObject() : JObject.FromObject(payload));
+            if (markerCode < 0 || markerCode > 255) throw new ArgumentOutOfRangeException(nameof(markerCode));
+            RequireReady();
+            long time = Write(type, tag, payload == null ? new JObject() : JObject.FromObject(payload));
+            if (markerCode != 0 && bridge?.Driver == "mock") bridge.Marker("e" + accepted, tag, markerCode, time);
         }
 
         public void BeginBlock()
         {
+            RequireReady();
             if (block.HasValue) throw new InvalidOperationException("Block already active");
             block = ++blockNumber;
             Write("block", "block_start", new JObject());
@@ -153,6 +210,7 @@ namespace PsyGamesLab.PsyUnity
 
         public void RecordStep(Array actions, object state)
         {
+            RequireReady();
             if (!replay) throw new InvalidOperationException("Configure replay before recording steps");
             var input = JArray.FromObject(actions);
             var frame = JObject.FromObject(state);
@@ -165,6 +223,12 @@ namespace PsyGamesLab.PsyUnity
         public void End(string reason = "completed")
         {
             if (Closed) return;
+            if (bridge != null)
+            {
+                bridge.Dispose();
+                manifest["transport"] = bridge.Report();
+                if (BridgeState != BridgeState.Closed) reason = "interrupted";
+            }
             if (block.HasValue) EndBlock();
             bool complete = reason != "shutdown" && reason != "interrupted" && reason != "cancelled"
                 && reason != "aborted" && reason != "open_failed" && (!replay || Tick > 0);
